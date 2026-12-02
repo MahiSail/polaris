@@ -1283,6 +1283,31 @@ func (s *Store) MihomoClientConfigNamesUsingListener(ctx context.Context, listen
 	return result, nil
 }
 
+// MihomoClientConfigNamesUsingNode returns the subscription names that
+// reference any endpoint hosted by a server node.
+func (s *Store) MihomoClientConfigNamesUsingNode(ctx context.Context, nodeID string) ([]string, error) {
+	listeners, err := s.ListListeners(ctx, nodeID)
+	if err != nil {
+		return nil, err
+	}
+	names := map[string]struct{}{}
+	for _, listener := range listeners {
+		affected, err := s.MihomoClientConfigNamesUsingListener(ctx, listener.ID)
+		if err != nil {
+			return nil, err
+		}
+		for _, name := range affected {
+			names[name] = struct{}{}
+		}
+	}
+	result := make([]string, 0, len(names))
+	for name := range names {
+		result = append(result, name)
+	}
+	sort.Strings(result)
+	return result, nil
+}
+
 // MihomoClientConfigNamesUsingProxyGroup returns the subscription names whose
 // resolved proxy-group tree contains the given group.
 func (s *Store) MihomoClientConfigNamesUsingProxyGroup(ctx context.Context, groupID string) ([]string, error) {

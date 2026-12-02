@@ -1025,7 +1025,13 @@ func (s *Store) ApproveRegistration(ctx context.Context, registrationID string) 
 }
 
 func (s *Store) RevokeNode(ctx context.Context, nodeID string) error {
-	updated, err := s.db.ExecContext(ctx, `UPDATE nodes SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL`, nowUnix(), nodeID)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	now := nowUnix()
+	updated, err := tx.ExecContext(ctx, `UPDATE nodes SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL`, now, nodeID)
 	if err != nil {
 		return fmt.Errorf("revoke node: %w", err)
 	}
@@ -1035,6 +1041,187 @@ func (s *Store) RevokeNode(ctx context.Context, nodeID string) error {
 	}
 	if changed != 1 {
 		return ErrNotFound
+	}
+	if err := cleanupRevokedNodeResources(ctx, tx, nodeID, now); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// cleanupRevokedNodeResources removes active listeners, endpoints, ingress routes,
+// proxy group / client subscription references, chained outbound pointers, route rules,
+// and dedicated ping-task bindings owned by a revoked node.
+func cleanupRevokedNodeResources(ctx context.Context, tx *sql.Tx, nodeID string, now int64) error {
+	rows, err := tx.QueryContext(ctx, `SELECT e.id FROM endpoints e JOIN listeners l ON l.id = e.listener_id WHERE l.node_id = ?`, nodeID)
+	if err != nil {
+		return fmt.Errorf("load node endpoints for revocation: %w", err)
+	}
+	endpointIDs := map[string]bool{}
+	for rows.Next() {
+		var endpointID string
+		if err := rows.Scan(&endpointID); err != nil {
+			rows.Close()
+			return fmt.Errorf("read node endpoint for revocation: %w", err)
+		}
+		endpointIDs[endpointID] = true
+	}
+	if err := rows.Close(); err != nil {
+		return fmt.Errorf("close node endpoints for revocation: %w", err)
+	}
+	if err := removeEndpointReferences(ctx, tx, endpointIDs); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE endpoints SET outbound_id = 'direct', updated_at = ? WHERE outbound_id IN (SELECT 'chain:' || e.id FROM endpoints e JOIN listeners l ON l.id = e.listener_id WHERE l.node_id = ?)`, now, nodeID); err != nil {
+		return fmt.Errorf("clear chained endpoint references for node: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE listeners SET outbound_id = '', updated_at = ? WHERE outbound_id IN (SELECT 'chain:' || e.id FROM endpoints e JOIN listeners l ON l.id = e.listener_id WHERE l.node_id = ?)`, now, nodeID); err != nil {
+		return fmt.Errorf("clear chained listener references for node: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM ingress_routes WHERE node_id = ? OR listener_id IN (SELECT id FROM listeners WHERE node_id = ?)`, nodeID, nodeID); err != nil {
+		return fmt.Errorf("delete node ingress routes: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM endpoints WHERE listener_id IN (SELECT id FROM listeners WHERE node_id = ?)`, nodeID); err != nil {
+		return fmt.Errorf("delete node endpoints: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM listener_certificates WHERE listener_id IN (SELECT id FROM listeners WHERE node_id = ?)`, nodeID); err != nil {
+		return fmt.Errorf("delete node listener certificates: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM listeners WHERE node_id = ?`, nodeID); err != nil {
+		return fmt.Errorf("delete node listeners: %w", err)
+	}
+	if err := removeNodeFromRouteRules(ctx, tx, nodeID, now); err != nil {
+		return err
+	}
+	if err := removeNodeFromPingTasks(ctx, tx, nodeID); err != nil {
+		return err
+	}
+	return nil
+}
+
+func removeNodeFromRouteRules(ctx context.Context, tx *sql.Tx, nodeID string, now int64) error {
+	rows, err := tx.QueryContext(ctx, `SELECT id, node_id, node_ids FROM route_rules`)
+	if err != nil {
+		return fmt.Errorf("load route rules for node cleanup: %w", err)
+	}
+	type ruleRow struct {
+		id          string
+		nodeID      string
+		nodeIDsJSON string
+	}
+	var rules []ruleRow
+	for rows.Next() {
+		var r ruleRow
+		if err := rows.Scan(&r.id, &r.nodeID, &r.nodeIDsJSON); err != nil {
+			rows.Close()
+			return fmt.Errorf("scan route rule for node cleanup: %w", err)
+		}
+		rules = append(rules, r)
+	}
+	if err := rows.Close(); err != nil {
+		return fmt.Errorf("close route rules for node cleanup: %w", err)
+	}
+	for _, r := range rules {
+		var parsed []string
+		if r.nodeIDsJSON != "" {
+			_ = json.Unmarshal([]byte(r.nodeIDsJSON), &parsed)
+		}
+		all := normalizeNodeIDs(parsed, r.nodeID)
+		found := r.nodeID == nodeID
+		remaining := make([]string, 0, len(all))
+		for _, nid := range all {
+			if nid == nodeID {
+				found = true
+				continue
+			}
+			remaining = append(remaining, nid)
+		}
+		if !found {
+			continue
+		}
+		if len(remaining) == 0 {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM route_rules WHERE id = ?`, r.id); err != nil {
+				return fmt.Errorf("delete empty route rule for revoked node: %w", err)
+			}
+			continue
+		}
+		nextPrimary := r.nodeID
+		if nextPrimary == "" || nextPrimary == nodeID {
+			nextPrimary = remaining[0]
+		}
+		encoded, err := json.Marshal(remaining)
+		if err != nil {
+			return fmt.Errorf("encode remaining route rule nodes: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE route_rules SET node_id = ?, node_ids = ?, updated_at = ? WHERE id = ?`, nextPrimary, string(encoded), now, r.id); err != nil {
+			return fmt.Errorf("update route rule for revoked node: %w", err)
+		}
+	}
+	return nil
+}
+
+func removeNodeFromPingTasks(ctx context.Context, tx *sql.Tx, nodeID string) error {
+	var tableExists int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'ping_tasks'`).Scan(&tableExists); err != nil {
+		return fmt.Errorf("check ping_tasks table: %w", err)
+	}
+	if tableExists == 0 {
+		return nil
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT id, node_ids FROM ping_tasks WHERE auto_join = 0`)
+	if err != nil {
+		return fmt.Errorf("load ping tasks for node cleanup: %w", err)
+	}
+	type taskRow struct {
+		id          int64
+		nodeIDsJSON string
+	}
+	var tasks []taskRow
+	for rows.Next() {
+		var t taskRow
+		if err := rows.Scan(&t.id, &t.nodeIDsJSON); err != nil {
+			rows.Close()
+			return fmt.Errorf("scan ping task for node cleanup: %w", err)
+		}
+		tasks = append(tasks, t)
+	}
+	if err := rows.Close(); err != nil {
+		return fmt.Errorf("close ping tasks for node cleanup: %w", err)
+	}
+	for _, t := range tasks {
+		var nodeIDs []string
+		_ = json.Unmarshal([]byte(t.nodeIDsJSON), &nodeIDs)
+		found := false
+		remaining := make([]string, 0, len(nodeIDs))
+		for _, nid := range nodeIDs {
+			nid = strings.TrimSpace(nid)
+			if nid == "" {
+				continue
+			}
+			if nid == nodeID {
+				found = true
+				continue
+			}
+			remaining = append(remaining, nid)
+		}
+		if !found {
+			continue
+		}
+		if len(remaining) == 0 {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM ping_tasks WHERE id = ?`, t.id); err != nil {
+				return fmt.Errorf("delete ping task for revoked node: %w", err)
+			}
+			if _, err := tx.ExecContext(ctx, `DELETE FROM node_latency_points WHERE probe_id = ?`, strconv.FormatInt(t.id, 10)); err != nil {
+				return fmt.Errorf("delete ping task latency points: %w", err)
+			}
+			continue
+		}
+		encoded, err := json.Marshal(remaining)
+		if err != nil {
+			return fmt.Errorf("encode remaining ping task nodes: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE ping_tasks SET node_ids = ? WHERE id = ?`, string(encoded), t.id); err != nil {
+			return fmt.Errorf("update ping task for revoked node: %w", err)
+		}
 	}
 	return nil
 }
@@ -2090,6 +2277,9 @@ func (s *Store) DeleteListener(ctx context.Context, listenerID string) error {
 	if _, err := tx.ExecContext(ctx, `UPDATE endpoints SET outbound_id = 'direct', updated_at = ? WHERE outbound_id IN (SELECT 'chain:' || id FROM endpoints WHERE listener_id = ?)`, nowUnix(), listenerID); err != nil {
 		return fmt.Errorf("clear chained listener endpoint references: %w", err)
 	}
+	if _, err := tx.ExecContext(ctx, `UPDATE listeners SET outbound_id = '', updated_at = ? WHERE outbound_id IN (SELECT 'chain:' || id FROM endpoints WHERE listener_id = ?)`, nowUnix(), listenerID); err != nil {
+		return fmt.Errorf("clear chained listener references: %w", err)
+	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM ingress_routes WHERE listener_id = ?`, listenerID); err != nil {
 		return fmt.Errorf("delete listener ingress routes: %w", err)
 	}
@@ -2282,6 +2472,9 @@ func (s *Store) DeleteEndpoint(ctx context.Context, endpointID string) error {
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE endpoints SET outbound_id = 'direct', updated_at = ? WHERE outbound_id = ?`, nowUnix(), ChainOutboundPrefix+endpointID); err != nil {
 		return fmt.Errorf("clear chained endpoint references: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE listeners SET outbound_id = '', updated_at = ? WHERE outbound_id = ?`, nowUnix(), ChainOutboundPrefix+endpointID); err != nil {
+		return fmt.Errorf("clear chained listener references: %w", err)
 	}
 	result, err := tx.ExecContext(ctx, `DELETE FROM endpoints WHERE id = ?`, endpointID)
 	if err != nil {
@@ -3190,7 +3383,44 @@ CREATE INDEX IF NOT EXISTS idx_ddns_change_records_domain ON ddns_change_records
 	_, _ = s.db.ExecContext(ctx, "UPDATE route_rules SET node_ids = '[\"' || node_id || '\"]' WHERE (node_ids = '' OR node_ids = '[]') AND node_id != ''")
 	_, _ = s.db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_audit_events_created_at ON audit_events(created_at DESC)`)
 	_, _ = s.db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_audit_events_target ON audit_events(target_type, target_id)`)
+	if err := s.migrateRevokedNodeResources(ctx); err != nil {
+		return err
+	}
 	return nil
+}
+
+func (s *Store) migrateRevokedNodeResources(ctx context.Context) error {
+	rows, err := s.db.QueryContext(ctx, `SELECT id FROM nodes WHERE revoked_at IS NOT NULL`)
+	if err != nil {
+		return fmt.Errorf("list revoked nodes for cleanup: %w", err)
+	}
+	var nodeIDs []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return fmt.Errorf("scan revoked node for cleanup: %w", err)
+		}
+		nodeIDs = append(nodeIDs, id)
+	}
+	if err := rows.Close(); err != nil {
+		return fmt.Errorf("close revoked nodes for cleanup: %w", err)
+	}
+	if len(nodeIDs) == 0 {
+		return nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	now := nowUnix()
+	for _, nodeID := range nodeIDs {
+		if err := cleanupRevokedNodeResources(ctx, tx, nodeID, now); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 // migrateLegacyCloudflareSettings moves the single-zone configuration into the

@@ -3553,13 +3553,26 @@ func (s *Server) revokeNode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	nodeID := r.PathValue("id")
+	var nodeName string
+	_ = s.store.db.QueryRowContext(r.Context(), `SELECT name FROM nodes WHERE id = ? AND revoked_at IS NULL`, nodeID).Scan(&nodeName)
+	chainNodeIDs, _ := s.store.NodeChainedNodeIDs(r.Context(), nodeID)
+	affected, _ := s.store.MihomoClientConfigNamesUsingNode(r.Context(), nodeID)
 	if err := s.store.RevokeNode(r.Context(), nodeID); err != nil {
 		writeError(w, err)
 		return
 	}
 	s.invalidateConnMetadataCache()
 	s.disconnectAgent(nodeID)
+	s.connHub.removeNode(nodeID)
+	clearNodeLatencyCache(nodeID)
 	_ = s.store.AppendAudit(r.Context(), operator.ID, "node.certificate_revoked", "node", nodeID, "node revoked")
+	if nodeName == "" {
+		nodeName = nodeID
+	}
+	s.notifySubscriptionConfigChanged("服务器", "移除", nodeName, "该服务器及其接入服务和节点已被删除，引用它们的代理分组与客户端订阅将不再包含相关节点", affected)
+	if len(chainNodeIDs) > 0 {
+		_, _ = s.dispatchNodeConfigurations(r.Context(), chainNodeIDs, operator.ID)
+	}
 	s.liveHub.publish(liveEvent{Kind: "node", NodeID: nodeID})
 	w.WriteHeader(http.StatusNoContent)
 }

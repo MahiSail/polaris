@@ -115,8 +115,8 @@ func TestUnavailableGroupMemberKeepsItsClientConfigUsable(t *testing.T) {
 	}
 }
 
-// Removing a server only marks it revoked; the accounts it hosted stay in the
-// proxy groups that named them. Those configurations must stay usable too.
+// Removing a server deletes its listeners and endpoints and prunes them from
+// proxy groups and subscriptions, while keeping client configurations usable.
 func TestRevokedNodeKeepsItsClientConfigUsable(t *testing.T) {
 	store, server, baseURL, session, csrfToken := newFeatureServer(t)
 	keptNode := approveTestNode(t, server, baseURL, session, csrfToken, "kept-node")
@@ -183,5 +183,146 @@ func TestRevokedNodeKeepsItsClientConfigUsable(t *testing.T) {
 	response = request(t, http.MethodPost, baseURL+"/api/v1/mihomo/client-configs/"+config.ID+"/copy", map[string]any{"name": "跨服务器配置副本"}, session, csrfToken)
 	if response.StatusCode != http.StatusCreated {
 		t.Fatalf("copy config after removing a server: got %d, want 201", response.StatusCode)
+	}
+}
+
+func TestRevokeNodeDeletesListenersEndpointsAndGroupReferences(t *testing.T) {
+	store, server, baseURL, session, csrfToken := newFeatureServer(t)
+	keptNode := approveTestNode(t, server, baseURL, session, csrfToken, "kept-node-2")
+	goneNode := approveTestNode(t, server, baseURL, session, csrfToken, "gone-node-2")
+	for _, nodeID := range []string{keptNode, goneNode} {
+		if err := store.SetNodeClientAddress(t.Context(), nodeID, nodeID+".example.com"); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	keptListener, err := store.CreateListener(t.Context(), control.Listener{
+		NodeID: keptNode, Name: "保留服务", Domain: keptNode + ".example.com", ListenAddr: "0.0.0.0", Port: 8443, Enabled: true,
+		Spec: control.ProtocolSpec{Protocol: "vless", Network: "tcp", Transport: control.TransportOptions{Type: "httpupgrade"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	goneListener, err := store.CreateListener(t.Context(), control.Listener{
+		NodeID: goneNode, Name: "待删服务", Domain: goneNode + ".example.com", ListenAddr: "0.0.0.0", Port: 8443, Enabled: true,
+		Spec: control.ProtocolSpec{Protocol: "vless", Network: "tcp", Transport: control.TransportOptions{Type: "httpupgrade"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	goneEndpoint, err := store.CreateEndpoint(t.Context(), control.Endpoint{
+		ListenerID: goneListener.ID, Name: "待删账号", Alias: "待删节点", Enabled: true,
+	}, control.EndpointCredentials{UUID: "bf000d23-0752-40b4-affe-68f7707a9671"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	keptEndpoint, err := store.CreateEndpoint(t.Context(), control.Endpoint{
+		ListenerID: keptListener.ID, Name: "保留账号", Alias: "保留节点", Enabled: true, OutboundID: control.ChainOutboundPrefix + goneEndpoint.ID,
+	}, control.EndpointCredentials{UUID: "bf000d23-0752-40b4-affe-68f7707a9670"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sharedGroup, err := store.CreateMihomoProxyGroup(t.Context(), control.MihomoProxyGroup{
+		Name: "混合分组", Strategy: "select",
+		Members: []control.MihomoGroupMember{{Kind: "endpoint", ID: keptEndpoint.ID}, {Kind: "endpoint", ID: goneEndpoint.ID}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	goneOnlyGroup, err := store.CreateMihomoProxyGroup(t.Context(), control.MihomoProxyGroup{
+		Name: "仅待删分组", Strategy: "select",
+		Members: []control.MihomoGroupMember{{Kind: "endpoint", ID: goneEndpoint.ID}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, _, err = store.CreateSubscription(t.Context(), control.SubscriptionInput{
+		Kind: control.ClientSubscription, Name: "client-sub", EndpointIDs: []string{keptEndpoint.ID, goneEndpoint.ID}, Enabled: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var config struct {
+		ID               string `json:"id"`
+		SubscriptionPath string `json:"subscription_path"`
+	}
+	payload := map[string]any{
+		"name": "全量配置", "proxy_group_ids": []string{sharedGroup.ID, goneOnlyGroup.ID}, "rule_mode": "table",
+		"rules": []map[string]any{{"type": "MATCH", "action": sharedGroup.Name}},
+	}
+	response := request(t, http.MethodPost, baseURL+"/api/v1/mihomo/client-configs", payload, session, csrfToken)
+	if response.StatusCode != http.StatusCreated {
+		t.Fatalf("create client config: got %d", response.StatusCode)
+	}
+	decodeBody(t, response, &config)
+
+	response = request(t, http.MethodPost, baseURL+"/api/v1/nodes/"+goneNode+"/revoke", nil, session, csrfToken)
+	if response.StatusCode != http.StatusNoContent {
+		t.Fatalf("revoke node via HTTP: got %d, want 204", response.StatusCode)
+	}
+	response.Body.Close()
+
+	listeners, err := store.ListListeners(t.Context(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, item := range listeners {
+		if item.NodeID == goneNode {
+			t.Fatalf("revoked node listener survived: %#v", item)
+		}
+	}
+
+	endpoints, err := store.ListEndpoints(t.Context(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, item := range endpoints {
+		if item.ID == goneEndpoint.ID {
+			t.Fatalf("revoked node endpoint survived: %#v", item)
+		}
+		if item.ID == keptEndpoint.ID && item.OutboundID != "direct" {
+			t.Fatalf("chained endpoint outbound_id = %q, want direct", item.OutboundID)
+		}
+	}
+
+	groups, err := store.ListMihomoProxyGroups(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, group := range groups {
+		if group.ID == sharedGroup.ID {
+			if len(group.Members) != 1 || group.Members[0].ID != keptEndpoint.ID {
+				t.Fatalf("shared group did not prune revoked endpoint: %#v", group)
+			}
+		}
+		if group.ID == goneOnlyGroup.ID {
+			if len(group.Members) != 0 {
+				t.Fatalf("gone-only group still has members: %#v", group)
+			}
+		}
+	}
+
+	subs, err := store.ListSubscriptions(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, sub := range subs {
+		for _, eid := range sub.EndpointIDs {
+			if eid == goneEndpoint.ID {
+				t.Fatalf("subscription %q still contains revoked endpoint %q", sub.Name, eid)
+			}
+		}
+	}
+
+	response = request(t, http.MethodGet, baseURL+config.SubscriptionPath, nil, "", "")
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("subscription after revoking node: got %d, want 200", response.StatusCode)
+	}
+	yaml := readBodyForTest(t, response)
+	if !strings.Contains(yaml, "保留节点") || strings.Contains(yaml, "待删节点") || !strings.Contains(yaml, "REJECT") {
+		t.Fatalf("unexpected subscription YAML after node revoke:\n%s", yaml)
 	}
 }
