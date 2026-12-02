@@ -190,8 +190,19 @@ test('浏览器页面回归：真实登录，核心工作区 API 使用路由替
   await page.route('**/api/v1/**', async (route) => {
     const request = route.request()
     const path = new URL(request.url()).pathname
-    if (request.method() === 'GET' && path === '/api/v1/nodes') return route.fulfill({ json: { nodes: [{ id: 'node-1', name: '测试服务器', client_address: '203.0.113.10' }] } })
-    if (request.method() === 'GET' && path === '/api/v1/nodes/node-1/metrics') return route.fulfill({ json: { report: null } })
+    if (request.method() === 'GET' && path === '/api/v1/nodes') {
+      return route.fulfill({
+        json: {
+          nodes: [
+            { id: 'node-1', name: '测试服务器', client_address: '203.0.113.10' },
+            { id: 'node-ddns', name: 'DDNS服务器', client_address: 'ddns.example.com', ddns_enabled: true, last_observed_ip: '198.51.100.88' },
+          ],
+        },
+      })
+    }
+    if (request.method() === 'GET' && (path === '/api/v1/nodes/node-1/metrics' || path === '/api/v1/nodes/node-ddns/metrics')) {
+      return route.fulfill({ json: { report: null } })
+    }
     if (request.method() === 'GET' && path === '/api/v1/listeners') return route.fulfill({ json: { listeners: [listener] } })
     if (request.method() === 'GET' && path === '/api/v1/outbounds') return route.fulfill({ json: { outbounds: [] } })
     if (request.method() === 'GET' && path === '/api/v1/cloudflare/settings') {
@@ -586,7 +597,8 @@ test('浏览器页面回归：真实登录，核心工作区 API 使用路由替
   const dnsDialog = page.getByRole('dialog', { name: '修改域名记录', exact: true })
   await expect(dnsDialog).toBeVisible()
   expect(await dnsDialog.locator('input').evaluateAll((inputs) => inputs.map((input) => input.value)))
-    .toEqual(expect.arrayContaining(['httpupgrade.example.com', '203.0.113.10']))
+    .toEqual(expect.arrayContaining(['httpupgrade', '203.0.113.10']))
+  await expect(dnsDialog.getByText('.example.com', { exact: true })).toBeVisible()
   await dnsDialog.locator('.el-form-item', { hasText: '指向地址或内容' }).getByRole('textbox').fill('203.0.113.20')
   await dnsDialog.getByRole('button', { name: '保存', exact: true }).click()
   await expect(page.getByText('域名记录已写入 Cloudflare', { exact: true })).toBeVisible()
@@ -600,11 +612,16 @@ test('浏览器页面回归：真实登录，核心工作区 API 使用路由替
   await expect(dnsDialog.getByText('关联的服务器')).toHaveCount(0)
   await dnsDialog.getByRole('button', { name: '取消', exact: true }).click()
 
-  // Creating asks for the record itself and nothing else; the server address is
-  // one click away so nobody has to copy it across pages.
+  // Creating asks for the host prefix under the chosen zone and only offers IPs for A records.
   await page.getByRole('button', { name: '新建', exact: true }).click()
   const newDNSDialog = page.getByRole('dialog', { name: '新建域名记录', exact: true })
-  await newDNSDialog.locator('.el-form-item', { hasText: '域名' }).getByRole('textbox').fill('new.example.com')
+  await newDNSDialog.locator('.el-form-item', { hasText: '域名' }).getByRole('textbox').fill('new')
+  await expect(newDNSDialog.getByText('完整域名：new.example.com', { exact: true })).toBeVisible()
+  await expect(newDNSDialog.getByText('DDNS服务器 · 198.51.100.88', { exact: true })).toBeVisible()
+  await expect(newDNSDialog.getByText('ddns.example.com')).toHaveCount(0)
+  await newDNSDialog.locator('.el-form-item', { hasText: '指向地址或内容' }).getByRole('textbox').fill('ddns.example.com')
+  await newDNSDialog.getByRole('button', { name: '保存', exact: true }).click()
+  await expect(page.getByText('A 记录的指向地址只能填写有效的 IPv4 地址', { exact: true })).toBeVisible()
   await newDNSDialog.getByText('测试服务器 · 203.0.113.10', { exact: true }).click()
   await newDNSDialog.getByRole('button', { name: '保存', exact: true }).click()
   await expect(page.getByText('域名记录已写入 Cloudflare', { exact: true })).toBeVisible()

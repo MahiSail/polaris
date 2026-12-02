@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"sort"
 	"strings"
 	"sync"
@@ -371,6 +372,26 @@ func normalizeCloudflareRecordFields(record *CloudflareRecord) error {
 	if record.Content == "" {
 		return userErrorf("请填写指向地址或内容")
 	}
+	switch record.Type {
+	case "A":
+		ip := net.ParseIP(record.Content)
+		if ip == nil || ip.To4() == nil {
+			return userErrorf("A 记录的指向地址只能填写有效的 IPv4 地址")
+		}
+		record.Content = ip.To4().String()
+	case "AAAA":
+		ip := net.ParseIP(record.Content)
+		if ip == nil || ip.To4() != nil {
+			return userErrorf("AAAA 记录的指向地址只能填写有效的 IPv6 地址")
+		}
+		record.Content = ip.String()
+	case "CNAME":
+		target := strings.TrimSuffix(strings.ToLower(record.Content), ".")
+		if net.ParseIP(target) != nil || !validSNI(target) {
+			return userErrorf("CNAME 记录的内容只能填写有效的目标域名")
+		}
+		record.Content = target
+	}
 	if record.Proxied {
 		// Cloudflare forces automatic TTL on proxied records.
 		record.TTL = 1
@@ -630,18 +651,38 @@ func (s *Store) cloudflareBindingIndex(ctx context.Context) (map[string][]Cloudf
 		}
 	}
 	byAddress := map[string][]string{}
-	addressRows, err := s.db.QueryContext(ctx, `SELECT LOWER(client_address), name FROM nodes
-		WHERE client_address <> '' AND revoked_at IS NULL ORDER BY name, id`)
+	addressRows, err := s.db.QueryContext(ctx, `SELECT LOWER(client_address), COALESCE(last_observed_ip, ''), COALESCE(ip_addresses, '[]'), COALESCE(ip_mappings, '{}'), name FROM nodes
+		WHERE revoked_at IS NULL ORDER BY name, id`)
 	if err != nil {
 		return nil, nil, fmt.Errorf("index server addresses: %w", err)
 	}
 	defer addressRows.Close()
 	for addressRows.Next() {
-		var address, nodeName string
-		if err := addressRows.Scan(&address, &nodeName); err != nil {
+		var clientAddr, observedIP, ipAddrsJSON, ipMappingsJSON, nodeName string
+		if err := addressRows.Scan(&clientAddr, &observedIP, &ipAddrsJSON, &ipMappingsJSON, &nodeName); err != nil {
 			return nil, nil, err
 		}
-		byAddress[address] = append(byAddress[address], nodeName)
+		seenAddr := map[string]bool{}
+		addAddr := func(addr string) {
+			addr = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(addr)), ".")
+			if addr == "" || seenAddr[addr] {
+				return
+			}
+			seenAddr[addr] = true
+			byAddress[addr] = append(byAddress[addr], nodeName)
+		}
+		addAddr(clientAddr)
+		addAddr(observedIP)
+		for _, ip := range parseJSONStringSlice(ipAddrsJSON) {
+			if parsed := net.ParseIP(strings.TrimSpace(ip)); isPublicRoutableIP(parsed, true) || isPublicRoutableIP(parsed, false) {
+				addAddr(parsed.String())
+			}
+		}
+		for pubIP := range parseJSONStringMap(ipMappingsJSON) {
+			if parsed := net.ParseIP(strings.TrimSpace(pubIP)); isPublicRoutableIP(parsed, true) || isPublicRoutableIP(parsed, false) {
+				addAddr(parsed.String())
+			}
+		}
 	}
 	return byDomain, byAddress, addressRows.Err()
 }

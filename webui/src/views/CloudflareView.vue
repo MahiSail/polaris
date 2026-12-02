@@ -4,6 +4,14 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import { Delete, Edit, Plus, Refresh, Search, Setting } from '@element-plus/icons-vue'
 import { api, del, post, put } from '../api'
 import { formatDateTime, includesText } from '../format'
+import {
+  buildCloudflareNodeTargets,
+  cloudflareContentPlaceholder,
+  cloudflareTargetPickLabel,
+  resolveRecordFullName,
+  stripRecordZoneSuffix,
+  validateCloudflareRecordContent,
+} from '../cloudflare'
 import PageHeader from '../components/PageHeader.vue'
 import PagedTable from '../components/PagedTable.vue'
 import DDNSHistoryTable from '../components/DDNSHistoryTable.vue'
@@ -33,7 +41,10 @@ const keyword = ref('')
 const selectedType = ref('')
 const selectedNode = ref('')
 
-const nodeAddresses = computed(() => appState.nodes.filter((node) => node.client_address))
+const nodeTargets = computed(() => buildCloudflareNodeTargets(appState.nodes || [], record.type))
+const resolvedRecordName = computed(() => resolveRecordFullName(record.name, record.zone_name))
+const contentPlaceholder = computed(() => cloudflareContentPlaceholder(record.type))
+const targetPickLabel = computed(() => cloudflareTargetPickLabel(record.type))
 // One console can manage several Cloudflare zones. Each has its own token, so
 // each reports its own connection state.
 const zones = computed(() => settings.value.zones || [])
@@ -159,7 +170,7 @@ function editRecord(row) {
   Object.assign(record, {
     id: row.id,
     type: row.type,
-    name: String(row.name || '').replace(/\.$/, ''),
+    name: stripRecordZoneSuffix(row.name, row.zone_name),
     content: row.content,
     ttl: row.ttl || 1,
     proxied: Boolean(row.proxied),
@@ -168,16 +179,18 @@ function editRecord(row) {
   recordOpen.value = true
 }
 
-// A bare label such as "proxy" becomes the full name under the chosen zone, so
-// nobody has to remember which suffix a record belongs to.
-function qualifyRecordName() {
-  const name = String(record.name || '').trim().replace(/\.$/, '').toLowerCase()
-  if (name && !name.includes('.') && record.zone_name) record.name = `${name}.${record.zone_name}`
-}
-
 async function saveRecord() {
-  qualifyRecordName()
-  const body = { type: record.type, name: record.name, content: record.content, ttl: record.ttl, proxied: record.proxied }
+  const fullName = resolveRecordFullName(record.name, record.zone_name)
+  if (!fullName) {
+    ElMessage.warning('请填写域名或主机前缀')
+    return
+  }
+  const contentError = validateCloudflareRecordContent(record.type, record.content)
+  if (contentError) {
+    ElMessage.warning(contentError)
+    return
+  }
+  const body = { type: record.type, name: fullName, content: String(record.content || '').trim(), ttl: record.ttl, proxied: record.proxied }
   saving.value = true
   try {
     if (record.id) await put(`/cloudflare/records/${record.id}`, body)
@@ -366,16 +379,21 @@ onMounted(load)
       <el-form label-position="top">
         <el-row :gutter="16">
           <el-col :span="8"><el-form-item label="记录类型"><el-select v-model="record.type"><el-option v-for="type in ['A','AAAA','CNAME','TXT']" :key="type" :label="type" :value="type" /></el-select></el-form-item></el-col>
-          <el-col :span="16"><el-form-item label="所属区域"><el-select v-model="record.zone_name" placeholder="选择区域" style="width: 100%"><el-option v-for="zone in zones" :key="zone.zone_id" :label="zone.zone_name" :value="zone.zone_name" /></el-select></el-form-item></el-col>
+          <el-col :span="16"><el-form-item label="所属区域"><el-select v-model="record.zone_name" :disabled="Boolean(record.id)" placeholder="选择区域" style="width: 100%"><el-option v-for="zone in zones" :key="zone.zone_id" :label="zone.zone_name" :value="zone.zone_name" /></el-select></el-form-item></el-col>
         </el-row>
-        <el-form-item label="域名"><el-input v-model="record.name" :placeholder="`proxy.${record.zone_name || settings.zone_name || 'example.com'}`" /></el-form-item>
+        <el-form-item label="域名" required>
+          <el-input v-model="record.name" :placeholder="record.zone_name ? '输入主机前缀（如 proxy，根域名填 @）' : '输入完整域名'">
+            <template v-if="record.zone_name" #append>.{{ record.zone_name }}</template>
+          </el-input>
+          <div v-if="resolvedRecordName" class="form-hint">完整域名：{{ resolvedRecordName }}</div>
+        </el-form-item>
         <el-form-item label="指向地址或内容" required>
-          <el-input v-model="record.content" />
-          <!-- 关联关系由平台自动识别，这里只是省去手抄服务器地址。 -->
-          <div v-if="nodeAddresses.length" class="address-picks">
-            <span class="form-hint">填入服务器地址：</span>
-            <el-tag v-for="node in nodeAddresses" :key="node.id" class="address-pick" @click="record.content = node.client_address">
-              {{ node.name }} · {{ node.client_address }}
+          <el-input v-model="record.content" :placeholder="contentPlaceholder" />
+          <!-- 关联关系由平台自动识别，这里只提取匹配当前记录类型的服务器 IP 或域名。 -->
+          <div v-if="nodeTargets.length" class="address-picks">
+            <span class="form-hint">{{ targetPickLabel }}</span>
+            <el-tag v-for="item in nodeTargets" :key="item.key" class="address-pick" @click="record.content = item.value">
+              {{ item.label }}
             </el-tag>
           </div>
         </el-form-item>

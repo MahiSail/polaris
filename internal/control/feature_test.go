@@ -909,6 +909,19 @@ func TestCloudflareRecordsWriteStraightToTheZone(t *testing.T) {
 	}
 	outsideZone.Body.Close()
 
+	for _, invalid := range []map[string]any{
+		{"name": "bad-a.example.com", "type": "A", "content": "ddns.example.com", "ttl": 1},
+		{"name": "bad-a-v6.example.com", "type": "A", "content": "2001:db8::1", "ttl": 1},
+		{"name": "bad-aaaa.example.com", "type": "AAAA", "content": "203.0.113.10", "ttl": 1},
+		{"name": "bad-cname.example.com", "type": "CNAME", "content": "203.0.113.10", "ttl": 1},
+	} {
+		resp := request(t, http.MethodPost, httpServer.URL+"/api/v1/cloudflare/records", invalid, session, csrfToken)
+		if resp.StatusCode == http.StatusCreated {
+			t.Fatalf("accepted invalid record content %#v", invalid)
+		}
+		resp.Body.Close()
+	}
+
 	// A note added in the Cloudflare console must survive an edit made here.
 	fake.mu.Lock()
 	commented := fake.records[created.ID]

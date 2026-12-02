@@ -1,8 +1,8 @@
-function isIPv6(ip) {
+export function isIPv6(ip) {
   return String(ip || '').includes(':')
 }
 
-function isPrivateOrLocalIP(ip) {
+export function isPrivateOrLocalIP(ip) {
   const s = String(ip || '').trim().toLowerCase()
   if (!s) return true
   if (s === '::1' || s.startsWith('fe80:') || s.startsWith('fc') || s.startsWith('fd')) return true

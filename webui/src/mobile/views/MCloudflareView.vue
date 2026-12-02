@@ -4,6 +4,14 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import { Plus, Refresh, Search, Setting } from '@element-plus/icons-vue'
 import { api, del, post, put } from '../../api'
 import { formatDate, formatDateTime, includesText } from '../../format'
+import {
+  buildCloudflareNodeTargets,
+  cloudflareContentPlaceholder,
+  cloudflareTargetPickLabel,
+  resolveRecordFullName,
+  stripRecordZoneSuffix,
+  validateCloudflareRecordContent,
+} from '../../cloudflare'
 import MPage from '../components/MPage.vue'
 import MSegmented from '../components/MSegmented.vue'
 import MSheet from '../components/MSheet.vue'
@@ -37,7 +45,10 @@ const actionTarget = ref(null)
 const actionKind = ref('record')
 
 const recordTypes = ['A', 'AAAA', 'CNAME', 'TXT']
-const nodeAddresses = computed(() => appState.nodes.filter((node) => node.client_address))
+const nodeTargets = computed(() => buildCloudflareNodeTargets(appState.nodes || [], record.type))
+const resolvedRecordName = computed(() => resolveRecordFullName(record.name, record.zone_name))
+const contentPlaceholder = computed(() => cloudflareContentPlaceholder(record.type))
+const targetPickLabel = computed(() => cloudflareTargetPickLabel(record.type))
 const zones = computed(() => settings.value.zones || [])
 const nodeFilterOptions = computed(() => [
   { value: '', label: '全部服务器' },
@@ -173,7 +184,7 @@ function editRecord(row) {
   Object.assign(record, {
     id: row.id,
     type: row.type,
-    name: String(row.name || '').replace(/\.$/, ''),
+    name: stripRecordZoneSuffix(row.name, row.zone_name),
     content: row.content,
     ttl: row.ttl || 1,
     proxied: Boolean(row.proxied),
@@ -182,15 +193,18 @@ function editRecord(row) {
   recordOpen.value = true
 }
 
-// 直接输入主机名时自动补上所选区域，省去记住后缀。
-function qualifyRecordName() {
-  const name = String(record.name || '').trim().replace(/\.$/, '').toLowerCase()
-  if (name && !name.includes('.') && record.zone_name) record.name = `${name}.${record.zone_name}`
-}
-
 async function saveRecord() {
-  qualifyRecordName()
-  const body = { type: record.type, name: record.name, content: record.content, ttl: record.ttl, proxied: record.proxied }
+  const fullName = resolveRecordFullName(record.name, record.zone_name)
+  if (!fullName) {
+    ElMessage.warning('请填写域名或主机前缀')
+    return
+  }
+  const contentError = validateCloudflareRecordContent(record.type, record.content)
+  if (contentError) {
+    ElMessage.warning(contentError)
+    return
+  }
+  const body = { type: record.type, name: fullName, content: String(record.content || '').trim(), ttl: record.ttl, proxied: record.proxied }
   saving.value = true
   try {
     if (record.id) await put(`/cloudflare/records/${record.id}`, body)
@@ -429,19 +443,23 @@ onMounted(load)
       </div>
       <div class="m-field">
         <label class="m-field__label">所属区域</label>
-        <MPicker v-model="record.zone_name" :options="zoneOptions" title="选择区域" placeholder="选择区域" aria-label="所属区域" />
+        <MPicker v-model="record.zone_name" :disabled="Boolean(record.id)" :options="zoneOptions" title="选择区域" placeholder="选择区域" aria-label="所属区域" />
       </div>
       <div class="m-field">
-        <label class="m-field__label">域名</label>
-        <el-input v-model="record.name" aria-label="域名" :placeholder="`proxy.${record.zone_name || settings.zone_name || 'example.com'}`" />
+        <label class="m-field__label">域名 <em>*</em></label>
+        <el-input v-model="record.name" aria-label="域名" :placeholder="record.zone_name ? '输入主机前缀（如 proxy，根域名填 @）' : '输入完整域名'">
+          <template v-if="record.zone_name" #append>.{{ record.zone_name }}</template>
+        </el-input>
+        <div v-if="resolvedRecordName" class="m-field__hint">完整域名：{{ resolvedRecordName }}</div>
       </div>
       <div class="m-field">
         <label class="m-field__label">指向地址或内容 <em>*</em></label>
-        <el-input v-model="record.content" aria-label="指向地址或内容" />
-        <!-- 关联关系由平台自动识别，这几个标签只是省去手抄服务器地址。 -->
-        <div v-if="nodeAddresses.length" class="m-chips">
-          <button v-for="node in nodeAddresses" :key="node.id" type="button" class="m-chip pick" @click="record.content = node.client_address">
-            {{ node.name }} · {{ node.client_address }}
+        <el-input v-model="record.content" aria-label="指向地址或内容" :placeholder="contentPlaceholder" />
+        <!-- 关联关系由平台自动识别，这几个标签只提取匹配当前记录类型的服务器 IP 或域名。 -->
+        <div v-if="nodeTargets.length" class="m-field__hint" style="margin-top: 8px">{{ targetPickLabel }}</div>
+        <div v-if="nodeTargets.length" class="m-chips">
+          <button v-for="item in nodeTargets" :key="item.key" type="button" class="m-chip pick" @click="record.content = item.value">
+            {{ item.label }}
           </button>
         </div>
       </div>
