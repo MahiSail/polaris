@@ -239,7 +239,7 @@ func (c *OCIClient) do(ctx context.Context, method, path string, bodyData any) (
 // TestConnection verifies credentials by querying the OCI regions endpoint on the Identity service.
 func (c *OCIClient) TestConnection(ctx context.Context) error {
 	region := strings.ToLower(strings.TrimSpace(c.cfg.Region))
-	baseURL := fmt.Sprintf("https://identity.%s.ds.oci.oraclecloud.com", region)
+	baseURL := fmt.Sprintf("https://identity.%s.oci.oraclecloud.com", region)
 	if !strings.HasPrefix(c.baseURL, "https://iaas.") {
 		baseURL = c.baseURL
 	}
